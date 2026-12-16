@@ -1,568 +1,1420 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Send, Rows3, FileText, Clock3, ImageIcon, BarChart3, Settings,
-  LogOut, Users, MessageSquare, ChevronRight, ChevronDown, CalendarDays,
-  Calendar, CloudUpload, Pencil, Braces, Plus, MoreVertical, Bell,
-  ClipboardList, Search, X, RefreshCw, Trash2, Edit3, Phone, Mail,
-  CheckCircle2, AlertCircle, Play, Ban, Save, Eye
+  LayoutDashboard, Send, Users, Rows3, FileText, Clock3, ImageIcon, BarChart3,
+  Settings as SettingsIcon, LogOut, Plus, Search, X, RefreshCw, Trash2, Edit3,
+  Upload, CheckCircle2, AlertCircle, Ban, Save, MoreHorizontal, RotateCcw,
+  Eye, EyeOff, Check, ChevronLeft, ChevronRight,
 } from "lucide-react";
 import "./App.css";
 
+/* ==========================================================
+   CONFIG AND HELPERS
+   ========================================================== */
+
 const API_URL = (import.meta.env.VITE_API_URL || "http://localhost:5000").replace(/\/$/, "");
+const TOKEN_KEY = "energymart_token";
+const USER_KEY = "energymart_user";
 
-const navItems = [
-  { name: "WhatsApp Messaging", icon: Send },
-  { name: "Lists", icon: Rows3 },
-  { name: "Templates", icon: ClipboardList },
-  { name: "Scheduled Messages", icon: Clock3 },
-  { name: "Media Library", icon: ImageIcon },
-  { name: "Reports", icon: BarChart3 },
-  { name: "Settings", icon: Settings },
-  { name: "Contacts", icon: Users },
-];
+const store = {
+  get: (k) => { try { return window.localStorage.getItem(k); } catch { return null; } },
+  set: (k, v) => { try { window.localStorage.setItem(k, v); } catch { /* storage unavailable */ } },
+  del: (k) => { try { window.localStorage.removeItem(k); } catch { /* storage unavailable */ } },
+};
 
-const emptyContact = { name: "", phone: "", email: "" };
-const emptyList = { name: "", description: "" };
-const emptyTemplate = { name: "", text: "" };
-const emptyCampaign = { name: "", listId: "", message: "" };
+async function request(path, options = {}, token) {
+  const response = await fetch(`${API_URL}${path}`, {
+    ...options,
+    headers: {
+      ...(options.body ? { "Content-Type": "application/json" } : {}),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(options.headers || {}),
+    },
+  });
 
-function WhatsAppLogo({ size = 70 }) {
-  return (
-    <svg width={size} height={size} viewBox="0 0 64 64" fill="none">
-      <path d="M32 6a26 26 0 0 0-22.3 39.4L6 58l12.9-3.4A26 26 0 1 0 32 6z" stroke="#25d366" strokeWidth="5" strokeLinejoin="round" fill="#fff" />
-      <g transform="translate(17.5 17.5) scale(1.2)" fill="#25d366">
-        <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z" />
-      </g>
-    </svg>
-  );
+  const raw = await response.text();
+  let data = {};
+
+  try { data = raw ? JSON.parse(raw) : {}; }
+  catch { throw new Error("Server returned an invalid response. Check backend logs."); }
+
+  if (response.status === 401 && token) {
+    const error = new Error(data.message || "Session expired. Please sign in again.");
+    error.unauthorized = true;
+    throw error;
+  }
+
+  if (!response.ok || data.success === false) {
+    throw new Error(data.message || data.error || `Request failed (${response.status})`);
+  }
+
+  return data;
 }
+
+const fmtDate = (value) =>
+  value ? new Date(value).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "-";
+
+const todayString = () => {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+};
+
+// Same rules as the backend: {name} and {first_name}
+const personalizeText = (text, name) => {
+  const full = String(name || "").trim();
+  return String(text || "")
+    .replace(/\{first_name\}/gi, full.split(/\s+/)[0] || "")
+    .replace(/\{name\}/gi, full);
+};
+
+function parseCsv(input) {
+  const text = input.replace(/^\uFEFF/, "");
+  const firstLine = text.split(/\r?\n/)[0] || "";
+  const delimiter = (firstLine.match(/;/g) || []).length > (firstLine.match(/,/g) || []).length ? ";" : ",";
+
+  const rows = [];
+  let row = [];
+  let cell = "";
+  let quoted = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+
+    if (quoted) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') { cell += '"'; i++; }
+        else quoted = false;
+      } else cell += ch;
+    } else if (ch === '"') quoted = true;
+    else if (ch === delimiter) { row.push(cell); cell = ""; }
+    else if (ch === "\n" || ch === "\r") {
+      if (ch === "\r" && text[i + 1] === "\n") i++;
+      row.push(cell); cell = "";
+      if (row.some((c) => c.trim())) rows.push(row);
+      row = [];
+    } else cell += ch;
+  }
+
+  row.push(cell);
+  if (row.some((c) => c.trim())) rows.push(row);
+
+  return rows;
+}
+
+function insertAtCursor(el, value, text, onChange) {
+  if (!el) return onChange(value + text);
+  const start = el.selectionStart ?? value.length;
+  const end = el.selectionEnd ?? value.length;
+  onChange(value.slice(0, start) + text + value.slice(end));
+  requestAnimationFrame(() => {
+    el.focus();
+    const pos = start + text.length;
+    el.setSelectionRange(pos, pos);
+  });
+}
+
+const NAV = [
+  { id: "dashboard", label: "Dashboard", short: "Home", icon: LayoutDashboard },
+  { id: "campaign", label: "New Campaign", short: "Campaign", icon: Send },
+  { id: "contacts", label: "Contacts", short: "Contacts", icon: Users },
+  { id: "lists", label: "Lists", short: "Lists", icon: Rows3 },
+  { id: "templates", label: "Templates", short: "Templates", icon: FileText },
+  { id: "scheduled", label: "Scheduled", short: "Scheduled", icon: Clock3 },
+  { id: "reports", label: "Reports", short: "Reports", icon: BarChart3 },
+  { id: "media", label: "Media Library", short: "Media", icon: ImageIcon },
+  { id: "settings", label: "Settings", short: "Settings", icon: SettingsIcon },
+];
+const BOTTOM_IDS = ["dashboard", "campaign", "contacts", "lists"];
+
+const AppContext = createContext(null);
+const useApp = () => useContext(AppContext);
+
+/* ==========================================================
+   SHARED COMPONENTS
+   ========================================================== */
 
 function Logo() {
   return (
-    <div className="logo">
-      <svg width="46" height="62" viewBox="0 0 46 62">
+    <div className="brand">
+      <svg width="34" height="46" viewBox="0 0 46 62" aria-hidden="true">
         <polygon points="22,2 4,34 20,34 14,52 26,30" fill="#f47b20" />
         <polygon points="26,22 42,22 18,60 24,36 12,36" fill="#1746c9" />
       </svg>
-      <div className="logo-text"><span className="l1">Energy</span><span className="l2">Mart</span></div>
+      <div className="brand-text"><span className="a">Energy</span><span className="b">Mart</span></div>
     </div>
   );
 }
 
-function PhoneIllustration() {
+function Modal({ title, onClose, wide, children }) {
+  useEffect(() => {
+    const onKey = (e) => { if (e.key === "Escape") onClose(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
   return (
-    <svg width="210" height="110" viewBox="0 0 210 110" fill="none">
-      <rect x="32" y="4" width="92" height="104" rx="14" fill="#fff" stroke="#0f1f3d" strokeWidth="5" />
-      <rect x="68" y="10" width="20" height="4" rx="2" fill="#0f1f3d" />
-      <rect x="32" y="96" width="92" height="12" fill="#0f1f3d" />
-      <circle cx="78" cy="56" r="19" fill="#25d366" />
-      <g transform="translate(66 44) scale(.5)" fill="#fff"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z" /></g>
-      <path d="M130 84 C 150 92, 160 80, 168 78 C 178 74, 186 60, 192 42" stroke="#1746c9" strokeWidth="1.5" strokeDasharray="3 4" strokeLinecap="round" />
-      <polygon points="178,14 204,8 190,34 186,24" fill="#f47b20" />
-      <polygon points="186,24 190,34 194,26" fill="#e06a10" />
-    </svg>
+    <div className="overlay" onMouseDown={onClose}>
+      <div className={`modal ${wide ? "wide" : ""}`} role="dialog" aria-modal="true" onMouseDown={(e) => e.stopPropagation()}>
+        <div className="modal-head">
+          <h3>{title}</h3>
+          <button className="icon-btn" onClick={onClose} aria-label="Close"><X size={18} /></button>
+        </div>
+        {children}
+      </div>
+    </div>
   );
 }
 
-function App() {
-  const [active, setActive] = useState("WhatsApp Messaging");
-  const [toast, setToast] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [contacts, setContacts] = useState([]);
-  const [lists, setLists] = useState([]);
-  const [templates, setTemplates] = useState([]);
-  const [campaigns, setCampaigns] = useState([]);
-  const [scheduled, setScheduled] = useState([]);
-  const [logs, setLogs] = useState([]);
-  const [reports, setReports] = useState({});
-  const [settings, setSettings] = useState({});
-  const [search, setSearch] = useState("");
+function Field({ label, hint, children }) {
+  return (
+    <label className="field">
+      <span>{label}</span>
+      {children}
+      {hint && <small>{hint}</small>}
+    </label>
+  );
+}
 
-  const [contactModal, setContactModal] = useState(false);
-  const [contactForm, setContactForm] = useState(emptyContact);
-  const [editingContact, setEditingContact] = useState(null);
+function PageHead({ title, subtitle, children }) {
+  return (
+    <div className="page-head">
+      <div><h1>{title}</h1>{subtitle && <p>{subtitle}</p>}</div>
+      {children && <div className="actions">{children}</div>}
+    </div>
+  );
+}
 
-  const [listModal, setListModal] = useState(false);
-  const [listForm, setListForm] = useState(emptyList);
-  const [editingList, setEditingList] = useState(null);
-  const [memberList, setMemberList] = useState(null);
-  const [memberContacts, setMemberContacts] = useState([]);
-  const [memberContactId, setMemberContactId] = useState("");
+function StatCard({ icon: Icon, label, value, tone = "" }) {
+  return (
+    <div className="stat">
+      <div className={`stat-icon ${tone}`}><Icon size={22} /></div>
+      <div><span>{label}</span><strong>{value ?? 0}</strong></div>
+    </div>
+  );
+}
 
-  const [templateModal, setTemplateModal] = useState(false);
-  const [templateForm, setTemplateForm] = useState(emptyTemplate);
-  const [editingTemplate, setEditingTemplate] = useState(null);
+function Empty({ icon: Icon, title, text, children }) {
+  return (
+    <div className="empty">
+      <div className="stat-icon"><Icon size={24} /></div>
+      <h3>{title}</h3>
+      <p>{text}</p>
+      {children}
+    </div>
+  );
+}
 
-  const [campaignForm, setCampaignForm] = useState(emptyCampaign);
-  const [scheduleForm, setScheduleForm] = useState({ listId: "", message: "", date: "", time: "" });
-  const [selectedTemplate, setSelectedTemplate] = useState("");
-  const [settingsForm, setSettingsForm] = useState({});
-  const [contactSearch, setContactSearch] = useState("");
-  const [fileRef] = [useRef(null)];
+function TableSkeleton() {
+  return <div>{[0, 1, 2, 3].map((i) => <div className="skeleton-row" key={i} />)}</div>;
+}
 
-  const showToast = (message) => {
-    setToast(message);
-    window.setTimeout(() => setToast(""), 2600);
+function StatusBadge({ value }) {
+  const tone =
+    ["Sent", "Completed"].includes(value) ? "success"
+    : ["Failed", "Partially Failed"].includes(value) ? "danger"
+    : value === "Processing" ? "info"
+    : ["Pending", "Partial"].includes(value) ? "warning"
+    : "";
+  return <span className={`badge ${tone}`}>{value || "Unknown"}</span>;
+}
+
+function Progress({ sent, failed, total }) {
+  const t = Number(total) || 0;
+  const s = Number(sent) || 0;
+  const f = Number(failed) || 0;
+  const pct = (n) => (t ? Math.min(100, (n / t) * 100) : 0);
+
+  return (
+    <div className="progress">
+      <div className="progress-bar">
+        <div className="ok" style={{ width: `${pct(s)}%` }} />
+        <div className="bad" style={{ width: `${pct(f)}%` }} />
+      </div>
+      <small>{s} sent{f ? `, ${f} failed` : ""} of {t}</small>
+    </div>
+  );
+}
+
+function VariableButtons({ onInsert }) {
+  return (
+    <div className="chips">
+      <span>Insert:</span>
+      <button type="button" className="chip" onClick={() => onInsert("{name}")}>{"{name}"}</button>
+      <button type="button" className="chip" onClick={() => onInsert("{first_name}")}>{"{first_name}"}</button>
+    </div>
+  );
+}
+
+function MessagePreview({ text, name }) {
+  const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const shown = personalizeText(text, name);
+
+  return (
+    <div className="wa">
+      <div className="wa-label">Preview for {name}</div>
+      <div className={`bubble ${shown ? "" : "placeholder"}`}>
+        {shown || "Your message will appear here as you type."}
+        <time>{time}</time>
+      </div>
+    </div>
+  );
+}
+
+function CampaignAction({ campaign }) {
+  const { runCampaign, sendingId, confirm } = useApp();
+  const labels = { Pending: "Send", Partial: "Continue", "Partially Failed": "Retry failed", Failed: "Retry", Processing: "Resume" };
+  const label = labels[campaign.status];
+
+  if (!label) return <span className="muted">-</span>;
+
+  const busy = sendingId === campaign.id;
+
+  const onClick = async () => {
+    const ok = await confirm(
+      `${label} "${campaign.name}"? Real WhatsApp messages will be sent. Contacts who already received it are skipped.`,
+      label
+    );
+    if (ok) runCampaign(campaign.id);
   };
 
-  const api = useCallback(async (path, options = {}) => {
-    const response = await fetch(`${API_URL}${path}`, {
-      ...options,
-      headers: {
-        ...(options.body ? { "Content-Type": "application/json" } : {}),
-        ...(options.headers || {}),
-      },
-    });
-    const raw = await response.text();
-    let data = {};
-    try { data = raw ? JSON.parse(raw) : {}; }
-    catch { throw new Error("Server returned an invalid response. Check backend logs."); }
-    if (!response.ok || data.success === false) {
-      throw new Error(data.message || data.error || `Request failed (${response.status})`);
+  return (
+    <button className="btn btn-outline sm" disabled={Boolean(sendingId)} onClick={onClick}>
+      {campaign.status === "Pending" ? <Send size={14} /> : <RotateCcw size={14} />}
+      {busy ? "Sending..." : label}
+    </button>
+  );
+}
+
+/* ==========================================================
+   LOGIN
+   ========================================================== */
+
+function Login({ onLogin }) {
+  const [form, setForm] = useState({ username: "", password: "" });
+  const [show, setShow] = useState(false);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const submit = async (e) => {
+    e.preventDefault();
+    setBusy(true);
+    setError("");
+
+    try {
+      const data = await request("/api/auth/login", { method: "POST", body: JSON.stringify(form) });
+      onLogin(data.token, data.user);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setBusy(false);
     }
-    return data;
+  };
+
+  return (
+    <div className="login-page">
+      <form className="login-card" onSubmit={submit}>
+        <Logo />
+        <h1>Sign in</h1>
+        <p>Manage your WhatsApp campaigns.</p>
+        {error && <div className="form-error">{error}</div>}
+        <Field label="Username">
+          <input className="input" autoFocus autoComplete="username" required value={form.username}
+            onChange={(e) => setForm({ ...form, username: e.target.value })} />
+        </Field>
+        <Field label="Password">
+          <div className="pw">
+            <input className="input" type={show ? "text" : "password"} autoComplete="current-password" required value={form.password}
+              onChange={(e) => setForm({ ...form, password: e.target.value })} />
+            <button type="button" className="icon-btn" onClick={() => setShow(!show)} aria-label={show ? "Hide password" : "Show password"}>
+              {show ? <EyeOff size={18} /> : <Eye size={18} />}
+            </button>
+          </div>
+        </Field>
+        <button className="btn btn-primary block" type="submit" disabled={busy}>{busy ? "Signing in..." : "Sign in"}</button>
+      </form>
+    </div>
+  );
+}
+
+/* ==========================================================
+   DASHBOARD
+   ========================================================== */
+
+function DashboardPage() {
+  const { auth, contacts, lists, campaigns, reports, loading, setPage } = useApp();
+
+  const steps = [
+    { done: contacts.length > 0, label: "Add your contacts", hint: "One by one, or import a CSV file.", go: "contacts" },
+    { done: lists.length > 0, label: "Create a list", hint: "Group contacts into an audience.", go: "lists" },
+    { done: lists.some((l) => Number(l.count) > 0), label: "Add contacts to a list", hint: "A campaign needs at least one contact.", go: "lists" },
+    { done: campaigns.length > 0, label: "Send your first campaign", hint: "Pick a list, write a message, send.", go: "campaign" },
+  ];
+  const allDone = steps.every((s) => s.done);
+  const recent = [...campaigns].reverse().slice(0, 8);
+
+  return (
+    <>
+      <PageHead title={`Welcome back, ${auth.user}`} subtitle="Here is how your messaging is doing.">
+        <button className="btn btn-primary" onClick={() => setPage("campaign")}><Send size={16} /> New Campaign</button>
+      </PageHead>
+
+      <div className="stats">
+        <StatCard icon={Users} label="Contacts" value={contacts.length} />
+        <StatCard icon={Rows3} label="Lists" value={lists.length} tone="orange" />
+        <StatCard icon={CheckCircle2} label="Messages sent" value={reports.sent} tone="green" />
+        <StatCard icon={AlertCircle} label="Failed" value={reports.failed} tone="red" />
+      </div>
+
+      {!allDone && !loading && (
+        <div className="card">
+          <div className="card-head"><h3>Get started</h3></div>
+          <div className="checklist">
+            {steps.map((s) => (
+              <button key={s.label} className={`check-item ${s.done ? "done" : ""}`} onClick={() => setPage(s.go)}>
+                <div className="check-dot">{s.done && <Check size={14} />}</div>
+                <div><strong>{s.label}</strong><span>{s.hint}</span></div>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div className="card">
+        <div className="card-head"><h3>Recent campaigns</h3></div>
+        {loading ? <TableSkeleton /> : !recent.length ? (
+          <Empty icon={Send} title="No campaigns yet" text="Your campaigns and their delivery progress will show up here.">
+            <button className="btn btn-primary" onClick={() => setPage("campaign")}>Create a campaign</button>
+          </Empty>
+        ) : (
+          <div className="table-wrap">
+            <table className="table">
+              <thead><tr><th>Campaign</th><th>Audience</th><th>Status</th><th>Progress</th><th>Created</th><th /></tr></thead>
+              <tbody>
+                {recent.map((c) => (
+                  <tr key={c.id}>
+                    <td><strong>{c.name}</strong></td>
+                    <td>{lists.find((l) => l.id === c.listId)?.name || "-"}</td>
+                    <td><StatusBadge value={c.status} /></td>
+                    <td><Progress sent={c.sent} failed={c.failed} total={c.total} /></td>
+                    <td className="muted">{fmtDate(c.createdAt)}</td>
+                    <td><CampaignAction campaign={c} /></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </>
+  );
+}
+
+/* ==========================================================
+   CAMPAIGN WIZARD
+   ========================================================== */
+
+function CampaignWizard() {
+  const { api, lists, templates, campaigns, loading, notify, loadAll, runCampaign, sendingId, setPage } = useApp();
+
+  const [step, setStep] = useState(1);
+  const [form, setForm] = useState({ name: "", listId: "", message: "", mode: "now", date: "", time: "" });
+  const [audience, setAudience] = useState([]);
+  const [created, setCreated] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const textRef = useRef(null);
+
+  const set = (patch) => setForm((old) => ({ ...old, ...patch }));
+  const list = lists.find((l) => l.id === form.listId);
+  const count = Number(list?.count) || 0;
+  const sampleName = audience[0]?.name || "Ahmed Khan";
+
+  useEffect(() => {
+    if (!form.listId) { setAudience([]); return undefined; }
+    let cancelled = false;
+
+    api(`/api/lists/${form.listId}/contacts`)
+      .then((d) => { if (!cancelled) setAudience(d.contacts || []); })
+      .catch(() => {});
+
+    return () => { cancelled = true; };
+  }, [form.listId, api]);
+
+  const canNext =
+    step === 1 ? Boolean(form.listId) && count > 0
+    : step === 2 ? Boolean(form.name.trim()) && Boolean(form.message.trim())
+    : form.mode === "now" || (Boolean(form.date) && Boolean(form.time));
+
+  const chooseTemplate = (id) => {
+    const t = templates.find((x) => x.id === id);
+    if (t) set({ message: t.text });
+  };
+
+  const submit = async () => {
+    setBusy(true);
+
+    try {
+      if (form.mode === "later") {
+        const scheduledAt = new Date(`${form.date}T${form.time}`).toISOString();
+        await api("/api/scheduled-messages", {
+          method: "POST",
+          body: JSON.stringify({ listId: form.listId, message: form.message, scheduledAt }),
+        });
+        await loadAll(true);
+        notify("Message scheduled");
+        setPage("scheduled");
+        return;
+      }
+
+      const data = await api("/api/campaigns", {
+        method: "POST",
+        body: JSON.stringify({ name: form.name, listId: form.listId, message: form.message }),
+      });
+
+      setCreated(data.campaign);
+      setStep(4);
+      runCampaign(data.campaign.id);
+    } catch (error) {
+      notify(error.message, "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const reset = () => {
+    setForm({ name: "", listId: "", message: "", mode: "now", date: "", time: "" });
+    setCreated(null);
+    setStep(1);
+  };
+
+  const stepLabels = ["Audience", "Message", "Review"];
+
+  /* ----- Step 4: live progress ----- */
+  if (step === 4 && created) {
+    const current = campaigns.find((c) => c.id === created.id) || created;
+    const sending = sendingId === created.id;
+    const total = Number(current.total) || count;
+    const needsMore = !sending && ["Partial", "Partially Failed", "Failed"].includes(current.status);
+
+    return (
+      <>
+        <PageHead title="Sending campaign" subtitle={current.name} />
+        <div className="card send-panel">
+          <h2>{sending ? "Sending messages..." : current.status === "Completed" ? "Campaign completed" : "Campaign finished"}</h2>
+          <p>{sending ? "Keep this page open until sending finishes." : "You can see every message in Reports."}</p>
+          <Progress sent={current.sent} failed={current.failed} total={total} />
+          <div className="send-nums">
+            <div><strong>{current.sent || 0}</strong><span>Sent</span></div>
+            <div><strong>{current.failed || 0}</strong><span>Failed</span></div>
+            <div><strong>{total}</strong><span>Total</span></div>
+          </div>
+          <div className="send-actions">
+            {needsMore && (
+              <button className="btn btn-primary" onClick={() => runCampaign(created.id)}>
+                <RotateCcw size={16} /> {current.status === "Partial" ? "Continue sending" : "Retry failed"}
+              </button>
+            )}
+            <button className="btn btn-outline" disabled={sending} onClick={() => setPage("dashboard")}>Go to dashboard</button>
+            <button className="btn btn-outline" disabled={sending} onClick={reset}>New campaign</button>
+          </div>
+        </div>
+      </>
+    );
+  }
+
+  return (
+    <>
+      <PageHead title="New campaign" subtitle="Choose who gets the message, write it, then send or schedule." />
+
+      <div className="stepper">
+        {stepLabels.map((label, i) => (
+          <div key={label} className={`step ${step === i + 1 ? "active" : ""} ${step > i + 1 ? "done" : ""}`}>
+            <span className="n">{step > i + 1 ? <Check size={13} /> : i + 1}</span>{label}
+          </div>
+        ))}
+      </div>
+
+      {step === 1 && (
+        <div className="card">
+          <div className="card-head"><h3>Who should receive this?</h3></div>
+          {loading ? <TableSkeleton /> : !lists.length ? (
+            <Empty icon={Rows3} title="No lists yet" text="Create a list and add contacts to it first.">
+              <button className="btn btn-primary" onClick={() => setPage("lists")}>Go to Lists</button>
+            </Empty>
+          ) : (
+            <div className="choices">
+              {lists.map((l) => (
+                <button key={l.id} className={`choice ${form.listId === l.id ? "selected" : ""}`}
+                  disabled={!Number(l.count)} onClick={() => set({ listId: l.id })}>
+                  <strong>{l.name}</strong>
+                  <span>{l.description || "No description"}</span>
+                  <span className="count">{Number(l.count) ? `${l.count} contacts` : "No contacts yet"}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {step === 2 && (
+        <div className="wizard-grid">
+          <div className="card">
+            <Field label="Campaign name" hint="Only for your reference, customers do not see it.">
+              <input className="input" placeholder="e.g. December offer" value={form.name} onChange={(e) => set({ name: e.target.value })} />
+            </Field>
+            {templates.length > 0 && (
+              <Field label="Start from a template">
+                <select className="select" defaultValue="" onChange={(e) => chooseTemplate(e.target.value)}>
+                  <option value="">Write my own message</option>
+                  {templates.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
+                </select>
+              </Field>
+            )}
+            <Field label="Message">
+              <textarea ref={textRef} className="textarea" rows={7} placeholder="Hi {first_name}, ..."
+                value={form.message} onChange={(e) => set({ message: e.target.value })} />
+            </Field>
+            <VariableButtons onInsert={(v) => insertAtCursor(textRef.current, form.message, v, (m) => set({ message: m }))} />
+            <small className="muted" style={{ display: "block", marginTop: 10 }}>{form.message.length} characters</small>
+          </div>
+          <MessagePreview text={form.message} name={sampleName} />
+        </div>
+      )}
+
+      {step === 3 && (
+        <div className="wizard-grid">
+          <div className="card">
+            <div className="card-head"><h3>Review</h3></div>
+            <div className="summary">
+              <div><span>Campaign</span><strong>{form.name}</strong></div>
+              <div><span>Audience</span><strong>{list?.name} ({count})</strong></div>
+              <div><span>First recipients</span><strong>{audience.slice(0, 3).map((c) => c.name).join(", ") || "-"}{count > 3 ? "..." : ""}</strong></div>
+            </div>
+
+            <div style={{ marginTop: 20 }}>
+              <div className="seg">
+                <button className={form.mode === "now" ? "on" : ""} onClick={() => set({ mode: "now" })}>Send now</button>
+                <button className={form.mode === "later" ? "on" : ""} onClick={() => set({ mode: "later" })}>Schedule</button>
+              </div>
+              {form.mode === "later" && (
+                <div className="grid-2">
+                  <Field label="Date"><input className="input" type="date" min={todayString()} value={form.date} onChange={(e) => set({ date: e.target.value })} /></Field>
+                  <Field label="Time"><input className="input" type="time" value={form.time} onChange={(e) => set({ time: e.target.value })} /></Field>
+                </div>
+              )}
+            </div>
+
+            <div className="note">
+              This sends real WhatsApp messages to {count} {count === 1 ? "contact" : "contacts"}. Plain text only reaches people who messaged you in the last 24 hours, otherwise WhatsApp requires an approved template.
+            </div>
+          </div>
+          <MessagePreview text={form.message} name={sampleName} />
+        </div>
+      )}
+
+      <div className="wizard-foot">
+        <button className="btn btn-outline" disabled={step === 1 || busy} onClick={() => setStep(step - 1)}><ChevronLeft size={16} /> Back</button>
+        {step < 3 ? (
+          <button className="btn btn-blue" disabled={!canNext} onClick={() => setStep(step + 1)}>Next <ChevronRight size={16} /></button>
+        ) : (
+          <button className="btn btn-primary" disabled={!canNext || busy} onClick={submit}>
+            <Send size={16} /> {busy ? "Please wait..." : form.mode === "now" ? `Send to ${count} contacts` : "Schedule message"}
+          </button>
+        )}
+      </div>
+    </>
+  );
+}
+
+/* ==========================================================
+   CONTACTS
+   ========================================================== */
+
+function ContactModal({ contact, onClose }) {
+  const { api, notify, loadAll } = useApp();
+  const [form, setForm] = useState({ name: contact?.name || "", phone: contact?.phone || "", email: contact?.email || "" });
+  const [busy, setBusy] = useState(false);
+
+  const submit = async (e) => {
+    e.preventDefault();
+    setBusy(true);
+
+    try {
+      await api(contact ? `/api/contacts/${contact.id}` : "/api/contacts", {
+        method: contact ? "PUT" : "POST",
+        body: JSON.stringify(form),
+      });
+      await loadAll(true);
+      notify(contact ? "Contact updated" : "Contact added");
+      onClose();
+    } catch (error) {
+      notify(error.message, "error");
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal title={contact ? "Edit contact" : "Add contact"} onClose={onClose}>
+      <form onSubmit={submit}>
+        <Field label="Full name"><input className="input" required autoFocus value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} /></Field>
+        <Field label="Phone number" hint="With country code, for example 923001234567. A leading 0 is treated as Pakistan.">
+          <input className="input" required type="tel" value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} />
+        </Field>
+        <Field label="Email (optional)"><input className="input" type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} /></Field>
+        <div className="modal-foot">
+          <button type="button" className="btn btn-outline" onClick={onClose}>Cancel</button>
+          <button className="btn btn-primary" disabled={busy}>{busy ? "Saving..." : "Save"}</button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+function ImportModal({ onClose }) {
+  const { api, lists, notify, loadAll } = useApp();
+  const [fileName, setFileName] = useState("");
+  const [rows, setRows] = useState([]);
+  const [hasHeader, setHasHeader] = useState(true);
+  const [map, setMap] = useState({ name: 0, phone: 1, email: -1 });
+  const [listId, setListId] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState(null);
+
+  const onFile = async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    const parsed = parseCsv(await file.text());
+
+    if (!parsed.length) { notify("That file looks empty", "error"); return; }
+
+    const header = parsed[0].map((h) => String(h).trim().toLowerCase());
+    const find = (re) => header.findIndex((h) => re.test(h));
+    const phone = find(/phone|mobile|number|whatsapp|cell|contact/);
+    const name = find(/name|naam/);
+    const email = find(/mail/);
+
+    if (phone >= 0) {
+      setHasHeader(true);
+      setMap({ name: name >= 0 ? name : 0, phone, email });
+    } else {
+      setHasHeader(false);
+      setMap({ name: 0, phone: Math.min(1, parsed[0].length - 1), email: parsed[0].length > 2 ? 2 : -1 });
+    }
+
+    setFileName(file.name);
+    setRows(parsed);
+  };
+
+  const columns = rows[0] ? rows[0].map((h, i) => (hasHeader && String(h).trim() ? String(h).trim() : `Column ${i + 1}`)) : [];
+  const data = hasHeader ? rows.slice(1) : rows;
+
+  const payload = data.map((r) => ({
+    name: (r[map.name] || "").trim(),
+    phone: (r[map.phone] || "").trim(),
+    email: map.email >= 0 ? (r[map.email] || "").trim() : "",
+  }));
+
+  const validCount = payload.filter((p) => p.name && p.phone.replace(/\D/g, "").length >= 8).length;
+
+  const submit = async () => {
+    setBusy(true);
+
+    try {
+      const res = await api("/api/contacts/import", { method: "POST", body: JSON.stringify({ contacts: payload, listId }) });
+      setResult(res);
+      await loadAll(true);
+    } catch (error) {
+      notify(error.message, "error");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (result) {
+    return (
+      <Modal title="Import finished" onClose={onClose}>
+        <div className="summary">
+          <div><span>New contacts added</span><strong>{result.added}</strong></div>
+          <div><span>Already existed (skipped)</span><strong>{result.duplicates}</strong></div>
+          <div><span>Invalid rows (skipped)</span><strong>{result.invalid}</strong></div>
+          {listId && <div><span>Added to the list</span><strong>{result.addedToList}</strong></div>}
+        </div>
+        <div className="modal-foot" style={{ marginTop: 18 }}><button className="btn btn-primary" onClick={onClose}>Done</button></div>
+      </Modal>
+    );
+  }
+
+  const colSelect = (key, allowNone) => (
+    <select className="select" value={map[key]} onChange={(e) => setMap({ ...map, [key]: Number(e.target.value) })}>
+      {allowNone && <option value={-1}>Not in file</option>}
+      {columns.map((c, i) => <option key={i} value={i}>{c}</option>)}
+    </select>
+  );
+
+  return (
+    <Modal title="Import contacts from CSV" onClose={onClose} wide>
+      <label className="dropzone">
+        <input type="file" accept=".csv,text/csv,text/plain" onChange={onFile} />
+        <Upload size={26} color="#1746c9" />
+        <strong>{fileName || "Choose a CSV file"}</strong>
+        <span>From Excel or Google Sheets use File, Save as, CSV. Up to 2000 rows.</span>
+      </label>
+
+      {rows.length > 0 && (
+        <>
+          <label className="check-row">
+            <input type="checkbox" checked={hasHeader} onChange={(e) => setHasHeader(e.target.checked)} /> First row contains column titles
+          </label>
+          <div className="grid-2">
+            <Field label="Name column">{colSelect("name")}</Field>
+            <Field label="Phone column">{colSelect("phone")}</Field>
+          </div>
+          <div className="grid-2">
+            <Field label="Email column">{colSelect("email", true)}</Field>
+            <Field label="Also add to list (optional)">
+              <select className="select" value={listId} onChange={(e) => setListId(e.target.value)}>
+                <option value="">Do not add to a list</option>
+                {lists.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
+              </select>
+            </Field>
+          </div>
+
+          <div className="table-wrap">
+            <table className="table">
+              <thead><tr><th>Name</th><th>Phone</th><th>Email</th></tr></thead>
+              <tbody>{payload.slice(0, 5).map((p, i) => <tr key={i}><td>{p.name || "-"}</td><td>{p.phone || "-"}</td><td>{p.email || "-"}</td></tr>)}</tbody>
+            </table>
+          </div>
+          <p className="muted" style={{ margin: "10px 0 4px", fontSize: 13.5 }}>{validCount} of {payload.length} rows look valid. Duplicates are detected automatically.</p>
+        </>
+      )}
+
+      <div className="modal-foot" style={{ marginTop: 14 }}>
+        <button className="btn btn-outline" onClick={onClose}>Cancel</button>
+        <button className="btn btn-primary" disabled={!validCount || busy} onClick={submit}>{busy ? "Importing..." : `Import ${validCount} contacts`}</button>
+      </div>
+    </Modal>
+  );
+}
+
+function ContactsPage() {
+  const { contacts, loading, api, notify, loadAll, confirm } = useApp();
+  const [q, setQ] = useState("");
+  const [modal, setModal] = useState(null);
+
+  const filtered = useMemo(() => {
+    const s = q.toLowerCase();
+    return contacts.filter((c) => `${c.name} ${c.phone} ${c.email}`.toLowerCase().includes(s));
+  }, [contacts, q]);
+
+  const remove = async (c) => {
+    if (!(await confirm(`Delete ${c.name}? They will also be removed from all lists.`, "Delete"))) return;
+
+    try {
+      await api(`/api/contacts/${c.id}`, { method: "DELETE" });
+      await loadAll(true);
+      notify("Contact deleted");
+    } catch (error) { notify(error.message, "error"); }
+  };
+
+  return (
+    <>
+      <PageHead title="Contacts" subtitle="Everyone you can message.">
+        <button className="btn btn-outline" onClick={() => setModal({ type: "import" })}><Upload size={16} /> Import CSV</button>
+        <button className="btn btn-primary" onClick={() => setModal({ type: "contact" })}><Plus size={16} /> Add contact</button>
+      </PageHead>
+
+      <div className="card">
+        <div className="card-head">
+          <div className="search"><Search size={17} /><input className="input" placeholder="Search name, phone or email" value={q} onChange={(e) => setQ(e.target.value)} /></div>
+          <span className="muted">{filtered.length} of {contacts.length}</span>
+        </div>
+        {loading ? <TableSkeleton /> : !filtered.length ? (
+          <Empty icon={Users} title={contacts.length ? "No matches" : "No contacts yet"} text={contacts.length ? "Try a different search." : "Add a contact, or import many at once from a CSV file."} />
+        ) : (
+          <div className="table-wrap">
+            <table className="table">
+              <thead><tr><th>Name</th><th>Phone</th><th>Email</th><th>Added</th><th /></tr></thead>
+              <tbody>
+                {filtered.map((c) => (
+                  <tr key={c.id}>
+                    <td><strong>{c.name}</strong></td><td>{c.phone}</td><td>{c.email || "-"}</td><td className="muted">{fmtDate(c.createdAt)}</td>
+                    <td><div className="row-actions">
+                      <button className="btn btn-outline sm" onClick={() => setModal({ type: "contact", contact: c })}><Edit3 size={14} /> Edit</button>
+                      <button className="btn btn-danger sm" onClick={() => remove(c)} aria-label="Delete"><Trash2 size={14} /></button>
+                    </div></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {modal?.type === "contact" && <ContactModal contact={modal.contact} onClose={() => setModal(null)} />}
+      {modal?.type === "import" && <ImportModal onClose={() => setModal(null)} />}
+    </>
+  );
+}
+
+/* ==========================================================
+   LISTS
+   ========================================================== */
+
+function ListModal({ list, onClose }) {
+  const { api, notify, loadAll } = useApp();
+  const [form, setForm] = useState({ name: list?.name || "", description: list?.description || "" });
+  const [busy, setBusy] = useState(false);
+
+  const submit = async (e) => {
+    e.preventDefault();
+    setBusy(true);
+
+    try {
+      await api(list ? `/api/lists/${list.id}` : "/api/lists", { method: list ? "PUT" : "POST", body: JSON.stringify(form) });
+      await loadAll(true);
+      notify(list ? "List updated" : "List created");
+      onClose();
+    } catch (error) { notify(error.message, "error"); setBusy(false); }
+  };
+
+  return (
+    <Modal title={list ? "Edit list" : "Create list"} onClose={onClose}>
+      <form onSubmit={submit}>
+        <Field label="List name"><input className="input" required autoFocus placeholder="e.g. Premium customers" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} /></Field>
+        <Field label="Description (optional)"><textarea className="textarea" style={{ minHeight: 80 }} value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} /></Field>
+        <div className="modal-foot">
+          <button type="button" className="btn btn-outline" onClick={onClose}>Cancel</button>
+          <button className="btn btn-primary" disabled={busy}>{busy ? "Saving..." : "Save"}</button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+function MembersModal({ list, onClose }) {
+  const { api, contacts, notify, loadAll, confirm } = useApp();
+  const [members, setMembers] = useState(null);
+  const [pick, setPick] = useState("");
+
+  const load = useCallback(async () => {
+    try { setMembers((await api(`/api/lists/${list.id}/contacts`)).contacts || []); }
+    catch (error) { notify(error.message, "error"); }
+  }, [api, list.id, notify]);
+
+  useEffect(() => { load(); }, [load]);
+
+  const add = async () => {
+    if (!pick) return;
+
+    try {
+      await api(`/api/lists/${list.id}/contacts`, { method: "POST", body: JSON.stringify({ contactId: pick }) });
+      setPick("");
+      await load();
+      await loadAll(true);
+    } catch (error) { notify(error.message, "error"); }
+  };
+
+  const remove = async (c) => {
+    if (!(await confirm(`Remove ${c.name} from this list?`, "Remove"))) return;
+
+    try {
+      await api(`/api/lists/${list.id}/contacts/${c.id}`, { method: "DELETE" });
+      await load();
+      await loadAll(true);
+    } catch (error) { notify(error.message, "error"); }
+  };
+
+  const available = members ? contacts.filter((c) => !members.some((m) => m.id === c.id)) : [];
+
+  return (
+    <Modal title={`Members of ${list.name}`} onClose={onClose} wide>
+      <div className="grid-2" style={{ gridTemplateColumns: "1fr auto", marginBottom: 14 }}>
+        <select className="select" value={pick} onChange={(e) => setPick(e.target.value)}>
+          <option value="">Select a contact to add</option>
+          {available.map((c) => <option key={c.id} value={c.id}>{c.name} - {c.phone}</option>)}
+        </select>
+        <button className="btn btn-primary" disabled={!pick} onClick={add}><Plus size={16} /> Add</button>
+      </div>
+      {members === null ? <TableSkeleton /> : !members.length ? <p className="muted">No contacts in this list yet.</p> : (
+        <div className="table-wrap">
+          <table className="table"><tbody>
+            {members.map((c) => (
+              <tr key={c.id}><td><strong>{c.name}</strong></td><td className="muted">{c.phone}</td>
+                <td><button className="btn btn-danger sm" onClick={() => remove(c)}><Trash2 size={14} /> Remove</button></td></tr>
+            ))}
+          </tbody></table>
+        </div>
+      )}
+    </Modal>
+  );
+}
+
+function ListsPage() {
+  const { lists, loading, api, notify, loadAll, confirm } = useApp();
+  const [modal, setModal] = useState(null);
+
+  const remove = async (l) => {
+    if (!(await confirm(`Delete the list "${l.name}"? The contacts themselves are kept.`, "Delete"))) return;
+
+    try { await api(`/api/lists/${l.id}`, { method: "DELETE" }); await loadAll(true); notify("List deleted"); }
+    catch (error) { notify(error.message, "error"); }
+  };
+
+  return (
+    <>
+      <PageHead title="Lists" subtitle="Group contacts into audiences for campaigns.">
+        <button className="btn btn-primary" onClick={() => setModal({ type: "list" })}><Plus size={16} /> Create list</button>
+      </PageHead>
+      <div className="card">
+        {loading ? <TableSkeleton /> : !lists.length ? (
+          <Empty icon={Rows3} title="No lists yet" text="Create your first list, then add contacts to it." />
+        ) : (
+          <div className="table-wrap">
+            <table className="table">
+              <thead><tr><th>Name</th><th>Description</th><th>Contacts</th><th>Created</th><th /></tr></thead>
+              <tbody>
+                {lists.map((l) => (
+                  <tr key={l.id}>
+                    <td><strong>{l.name}</strong></td><td className="wrap muted">{l.description || "-"}</td><td>{l.count || 0}</td><td className="muted">{fmtDate(l.createdAt)}</td>
+                    <td><div className="row-actions">
+                      <button className="btn btn-outline sm" onClick={() => setModal({ type: "members", list: l })}><Users size={14} /> Members</button>
+                      <button className="btn btn-outline sm" onClick={() => setModal({ type: "list", list: l })} aria-label="Edit"><Edit3 size={14} /></button>
+                      <button className="btn btn-danger sm" onClick={() => remove(l)} aria-label="Delete"><Trash2 size={14} /></button>
+                    </div></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+      {modal?.type === "list" && <ListModal list={modal.list} onClose={() => setModal(null)} />}
+      {modal?.type === "members" && <MembersModal list={modal.list} onClose={() => setModal(null)} />}
+    </>
+  );
+}
+
+/* ==========================================================
+   TEMPLATES
+   ========================================================== */
+
+function TemplateModal({ template, onClose }) {
+  const { api, notify, loadAll } = useApp();
+  const [form, setForm] = useState({ name: template?.name || "", text: template?.text || "" });
+  const [busy, setBusy] = useState(false);
+  const textRef = useRef(null);
+
+  const submit = async (e) => {
+    e.preventDefault();
+    setBusy(true);
+
+    try {
+      await api(template ? `/api/templates/${template.id}` : "/api/templates", { method: template ? "PUT" : "POST", body: JSON.stringify(form) });
+      await loadAll(true);
+      notify(template ? "Template updated" : "Template created");
+      onClose();
+    } catch (error) { notify(error.message, "error"); setBusy(false); }
+  };
+
+  return (
+    <Modal title={template ? "Edit template" : "Create template"} onClose={onClose} wide>
+      <form onSubmit={submit}>
+        <Field label="Template name"><input className="input" required autoFocus placeholder="e.g. Welcome message" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} /></Field>
+        <Field label="Message">
+          <textarea ref={textRef} className="textarea" required rows={6} value={form.text} onChange={(e) => setForm({ ...form, text: e.target.value })} />
+        </Field>
+        <VariableButtons onInsert={(v) => insertAtCursor(textRef.current, form.text, v, (t) => setForm((f) => ({ ...f, text: t })))} />
+        <div style={{ marginTop: 16 }}><MessagePreview text={form.text} name="Ahmed Khan" /></div>
+        <div className="modal-foot" style={{ marginTop: 16 }}>
+          <button type="button" className="btn btn-outline" onClick={onClose}>Cancel</button>
+          <button className="btn btn-primary" disabled={busy}>{busy ? "Saving..." : "Save"}</button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+function TemplatesPage() {
+  const { templates, loading, api, notify, loadAll, confirm } = useApp();
+  const [modal, setModal] = useState(null);
+
+  const remove = async (t) => {
+    if (!(await confirm(`Delete the template "${t.name}"?`, "Delete"))) return;
+
+    try { await api(`/api/templates/${t.id}`, { method: "DELETE" }); await loadAll(true); notify("Template deleted"); }
+    catch (error) { notify(error.message, "error"); }
+  };
+
+  return (
+    <>
+      <PageHead title="Templates" subtitle="Reusable messages you can pick when creating a campaign.">
+        <button className="btn btn-primary" onClick={() => setModal({})}><Plus size={16} /> Create template</button>
+      </PageHead>
+      {loading ? <div className="card"><TableSkeleton /></div> : !templates.length ? (
+        <div className="card"><Empty icon={FileText} title="No templates yet" text="Save the messages you send often, so you do not retype them." /></div>
+      ) : (
+        <div className="cards-grid">
+          {templates.map((t) => (
+            <div className="template-card" key={t.id}>
+              <h4>{t.name}</h4>
+              <p>{t.text}</p>
+              <div className="row-actions">
+                <button className="btn btn-outline sm" onClick={() => setModal({ template: t })}><Edit3 size={14} /> Edit</button>
+                <button className="btn btn-danger sm" onClick={() => remove(t)} aria-label="Delete"><Trash2 size={14} /></button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+      {modal && <TemplateModal template={modal.template} onClose={() => setModal(null)} />}
+    </>
+  );
+}
+
+/* ==========================================================
+   SCHEDULED, REPORTS, MEDIA, SETTINGS
+   ========================================================== */
+
+function ScheduledPage() {
+  const { scheduled, lists, loading, api, notify, loadAll, confirm, setPage } = useApp();
+
+  const cancel = async (item) => {
+    if (!(await confirm("Cancel this scheduled message?", "Cancel message"))) return;
+
+    try { await api(`/api/scheduled-messages/${item.id}`, { method: "DELETE" }); await loadAll(true); notify("Schedule cancelled"); }
+    catch (error) { notify(error.message, "error"); }
+  };
+
+  return (
+    <>
+      <PageHead title="Scheduled messages" subtitle="Messages waiting to be sent automatically.">
+        <button className="btn btn-primary" onClick={() => setPage("campaign")}><Plus size={16} /> Schedule a message</button>
+      </PageHead>
+      <div className="card">
+        {loading ? <TableSkeleton /> : !scheduled.length ? (
+          <Empty icon={Clock3} title="Nothing scheduled" text="Pick Schedule in the last step of a new campaign to send a message later." />
+        ) : (
+          <div className="table-wrap">
+            <table className="table">
+              <thead><tr><th>Audience</th><th>Message</th><th>Send at</th><th>Status</th><th>Sent at</th><th /></tr></thead>
+              <tbody>
+                {[...scheduled].reverse().map((s) => (
+                  <tr key={s.id}>
+                    <td>{lists.find((l) => l.id === s.listId)?.name || "-"}</td>
+                    <td className="wrap">{s.message}</td>
+                    <td>{fmtDate(s.scheduledAt)}</td>
+                    <td><StatusBadge value={s.status} /></td>
+                    <td className="muted">{fmtDate(s.sentAt)}</td>
+                    <td>{s.status === "Pending" && <button className="btn btn-danger sm" onClick={() => cancel(s)}><Ban size={14} /> Cancel</button>}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </>
+  );
+}
+
+function ReportsPage() {
+  const { reports, logs, loading } = useApp();
+  const [filter, setFilter] = useState("All");
+  const [q, setQ] = useState("");
+
+  const shown = useMemo(() => {
+    const s = q.toLowerCase();
+    return [...logs].reverse()
+      .filter((l) => (filter === "All" || l.status === filter) && `${l.to} ${l.message} ${l.error}`.toLowerCase().includes(s))
+      .slice(0, 200);
+  }, [logs, filter, q]);
+
+  return (
+    <>
+      <PageHead title="Reports" subtitle="Delivery results for every message." />
+      <div className="stats">
+        <StatCard icon={Send} label="Campaigns" value={reports.totalCampaigns} />
+        <StatCard icon={FileText} label="Messages" value={reports.totalMessages} tone="orange" />
+        <StatCard icon={CheckCircle2} label="Sent" value={reports.sent} tone="green" />
+        <StatCard icon={AlertCircle} label="Failed" value={reports.failed} tone="red" />
+      </div>
+      <div className="card">
+        <div className="card-head">
+          <div className="search"><Search size={17} /><input className="input" placeholder="Search recipient, message or error" value={q} onChange={(e) => setQ(e.target.value)} /></div>
+          <div className="seg" style={{ margin: 0 }}>
+            {["All", "Sent", "Failed"].map((f) => <button key={f} className={filter === f ? "on" : ""} onClick={() => setFilter(f)}>{f}</button>)}
+          </div>
+        </div>
+        {loading ? <TableSkeleton /> : !shown.length ? (
+          <Empty icon={BarChart3} title="No messages to show" text="Delivery history appears here after your first campaign." />
+        ) : (
+          <div className="table-wrap">
+            <table className="table">
+              <thead><tr><th>Recipient</th><th>Message</th><th>Status</th><th>Error</th><th>Date</th></tr></thead>
+              <tbody>
+                {shown.map((l) => (
+                  <tr key={l.id}>
+                    <td>{l.to}</td><td className="wrap">{l.message}</td><td><StatusBadge value={l.status} /></td>
+                    <td className="wrap err">{l.error || "-"}</td><td className="muted">{fmtDate(l.createdAt)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        {logs.length > 200 && <p className="muted" style={{ marginTop: 12, fontSize: 13 }}>Showing the latest 200 matching messages.</p>}
+      </div>
+    </>
+  );
+}
+
+function MediaPage() {
+  return (
+    <>
+      <PageHead title="Media library" subtitle="Images and documents to attach to messages." />
+      <div className="card"><Empty icon={ImageIcon} title="Coming later" text="Media upload and storage are planned for a later phase." /></div>
+    </>
+  );
+}
+
+function SettingsPage() {
+  const { settings, api, notify, loadAll, auth, logout } = useApp();
+  const [form, setForm] = useState(settings);
+  const [key, setKey] = useState("");
+  const [value, setValue] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => { setForm(settings); }, [settings]);
+
+  const addSetting = () => {
+    if (!key.trim()) return;
+    setForm((f) => ({ ...f, [key.trim()]: value }));
+    setKey(""); setValue("");
+  };
+
+  const save = async (e) => {
+    e.preventDefault();
+    setBusy(true);
+
+    try { await api("/api/settings", { method: "PUT", body: JSON.stringify(form) }); await loadAll(true); notify("Settings saved"); }
+    catch (error) { notify(error.message, "error"); }
+    finally { setBusy(false); }
+  };
+
+  return (
+    <>
+      <PageHead title="Settings" subtitle="Preferences stored in your Google Sheet." />
+
+      <div className="card">
+        <div className="card-head"><h3>Account</h3></div>
+        <div className="user-chip" style={{ padding: 0 }}>
+          <div className="avatar">{auth.user.slice(0, 1).toUpperCase()}</div>
+          <div><strong>{auth.user}</strong><span>Owner</span></div>
+          <button className="btn btn-outline sm" style={{ marginLeft: "auto" }} onClick={logout}><LogOut size={14} /> Log out</button>
+        </div>
+      </div>
+
+      <form className="card" onSubmit={save}>
+        <div className="card-head"><h3>Application settings</h3></div>
+        {Object.keys(form).length ? Object.entries(form).map(([k, v]) => (
+          <Field key={k} label={k}><input className="input" value={v ?? ""} onChange={(e) => setForm((f) => ({ ...f, [k]: e.target.value }))} /></Field>
+        )) : <p className="muted" style={{ marginBottom: 16 }}>No custom settings yet. Add one below.</p>}
+
+        <div className="grid-2" style={{ gridTemplateColumns: "1fr 1fr auto", alignItems: "end", marginBottom: 18 }}>
+          <Field label="New key"><input className="input" value={key} onChange={(e) => setKey(e.target.value)} /></Field>
+          <Field label="Value"><input className="input" value={value} onChange={(e) => setValue(e.target.value)} /></Field>
+          <button type="button" className="btn btn-outline" style={{ marginBottom: 16 }} onClick={addSetting}><Plus size={16} /> Add</button>
+        </div>
+        <button className="btn btn-primary" disabled={busy}><Save size={16} /> {busy ? "Saving..." : "Save settings"}</button>
+        <p className="muted" style={{ marginTop: 16, fontSize: 12.5 }}>WhatsApp credentials stay in the backend environment variables and are not managed here.</p>
+      </form>
+    </>
+  );
+}
+
+/* ==========================================================
+   SHELL (state, data loading, layout)
+   ========================================================== */
+
+function Shell({ auth, logout }) {
+  const [page, setPage] = useState("dashboard");
+  const [toast, setToast] = useState(null);
+  const [confirmState, setConfirmState] = useState(null);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [sendingId, setSendingId] = useState(null);
+  const [data, setData] = useState({ contacts: [], lists: [], templates: [], campaigns: [], scheduled: [], logs: [], reports: {}, settings: {} });
+  const toastTimer = useRef(null);
+
+  const notify = useCallback((message, type = "success") => {
+    setToast({ message, type });
+    window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToast(null), 3200);
   }, []);
 
-  const loadAll = useCallback(async () => {
-    setLoading(true);
+  const api = useCallback(async (path, options) => {
+    try { return await request(path, options, auth.token); }
+    catch (error) {
+      if (error.unauthorized) logout();
+      throw error;
+    }
+  }, [auth.token, logout]);
+
+  const confirm = useCallback((message, confirmLabel = "Confirm") =>
+    new Promise((resolve) => setConfirmState({ message, confirmLabel, resolve })), []);
+
+  const loadAll = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
+
     try {
-      const results = await Promise.all([
-        api("/api/contacts"), api("/api/lists"), api("/api/templates"),
-        api("/api/campaigns"), api("/api/scheduled-messages"),
-        api("/api/message-logs"), api("/api/reports"), api("/api/settings"),
+      const [c, l, t, cp, s, lg, r, st] = await Promise.all([
+        api("/api/contacts"), api("/api/lists"), api("/api/templates"), api("/api/campaigns"),
+        api("/api/scheduled-messages"), api("/api/message-logs"), api("/api/reports"), api("/api/settings"),
       ]);
-      setContacts(results[0].contacts || []);
-      setLists(results[1].lists || []);
-      setTemplates(results[2].templates || []);
-      setCampaigns(results[3].campaigns || []);
-      setScheduled(results[4].messages || []);
-      setLogs(results[5].logs || []);
-      setReports(results[6].reports || {});
-      setSettings(results[7].settings || {});
-      setSettingsForm(results[7].settings || {});
+
+      setData({
+        contacts: c.contacts || [], lists: l.lists || [], templates: t.templates || [],
+        campaigns: cp.campaigns || [], scheduled: s.messages || [], logs: lg.logs || [],
+        reports: r.reports || {}, settings: st.settings || {},
+      });
     } catch (error) {
-      showToast(error.message || "Unable to load dashboard data");
+      notify(error.message || "Unable to load data", "error");
     } finally {
       setLoading(false);
     }
-  }, [api]);
+  }, [api, notify]);
 
   useEffect(() => { loadAll(); }, [loadAll]);
 
+  // While a campaign is sending, poll its progress (one cheap request).
   useEffect(() => {
-    if (!["WhatsApp Messaging", "Reports"].includes(active)) return undefined;
+    if (!sendingId) return undefined;
+
     const timer = window.setInterval(async () => {
       try {
-        const [c, l, r, s] = await Promise.all([
-          api("/api/campaigns"), api("/api/scheduled-messages"),
-          api("/api/reports"), api("/api/message-logs"),
-        ]);
-        setCampaigns(c.campaigns || []);
-        setScheduled(l.messages || []);
-        setReports(r.reports || {});
-        setLogs(s.logs || []);
-      } catch { /* keep last successful data */ }
-    }, 8000);
+        const res = await api("/api/campaigns");
+        setData((old) => ({ ...old, campaigns: res.campaigns || old.campaigns }));
+      } catch { /* keep last known progress */ }
+    }, 4000);
+
     return () => window.clearInterval(timer);
-  }, [active, api]);
+  }, [sendingId, api]);
 
-  const refresh = async () => { await loadAll(); showToast("Data refreshed"); };
+  const runCampaign = useCallback(async (id) => {
+    setSendingId(id);
 
-  const saveContact = async (e) => {
-    e.preventDefault();
     try {
-      const path = editingContact ? `/api/contacts/${editingContact.id}` : "/api/contacts";
-      await api(path, { method: editingContact ? "PUT" : "POST", body: JSON.stringify(contactForm) });
-      setContactModal(false); setContactForm(emptyContact); setEditingContact(null);
-      await loadAll(); showToast(editingContact ? "Contact updated" : "Contact added");
-    } catch (error) { showToast(error.message); }
-  };
-
-  const deleteContact = async (contact) => {
-    if (!window.confirm(`Delete ${contact.name}? This also removes them from lists.`)) return;
-    try { await api(`/api/contacts/${contact.id}`, { method: "DELETE" }); await loadAll(); showToast("Contact deleted"); }
-    catch (error) { showToast(error.message); }
-  };
-
-  const saveList = async (e) => {
-    e.preventDefault();
-    try {
-      const path = editingList ? `/api/lists/${editingList.id}` : "/api/lists";
-      await api(path, { method: editingList ? "PUT" : "POST", body: JSON.stringify(listForm) });
-      setListModal(false); setListForm(emptyList); setEditingList(null);
-      await loadAll(); showToast(editingList ? "List updated" : "List created");
-    } catch (error) { showToast(error.message); }
-  };
-
-  const deleteList = async (list) => {
-    if (!window.confirm(`Delete list "${list.name}"? Its membership records will also be removed.`)) return;
-    try { await api(`/api/lists/${list.id}`, { method: "DELETE" }); await loadAll(); showToast("List deleted"); }
-    catch (error) { showToast(error.message); }
-  };
-
-  const openMembers = async (list) => {
-    try {
-      const data = await api(`/api/lists/${list.id}/contacts`);
-      setMemberList(list); setMemberContacts(data.contacts || []); setMemberContactId("");
-    } catch (error) { showToast(error.message); }
-  };
-
-  const addMember = async () => {
-    if (!memberList || !memberContactId) return showToast("Select a contact first");
-    try {
-      await api(`/api/lists/${memberList.id}/contacts`, { method: "POST", body: JSON.stringify({ contactId: memberContactId }) });
-      await openMembers(memberList); await loadAll(); showToast("Contact added to list");
-    } catch (error) { showToast(error.message); }
-  };
-
-  const removeMember = async (contact) => {
-    if (!memberList) return;
-    if (!window.confirm(`Remove ${contact.name} from this list?`)) return;
-    try {
-      await api(`/api/lists/${memberList.id}/contacts/${contact.id}`, { method: "DELETE" });
-      await openMembers(memberList); await loadAll(); showToast("Contact removed from list");
-    } catch (error) { showToast(error.message); }
-  };
-
-  const saveTemplate = async (e) => {
-    e.preventDefault();
-    try {
-      const path = editingTemplate ? `/api/templates/${editingTemplate.id}` : "/api/templates";
-      await api(path, { method: editingTemplate ? "PUT" : "POST", body: JSON.stringify(templateForm) });
-      setTemplateModal(false); setTemplateForm(emptyTemplate); setEditingTemplate(null);
-      await loadAll(); showToast(editingTemplate ? "Template updated" : "Template created");
-    } catch (error) { showToast(error.message); }
-  };
-
-  const deleteTemplate = async (template) => {
-    if (!window.confirm(`Delete template "${template.name}"?`)) return;
-    try { await api(`/api/templates/${template.id}`, { method: "DELETE" }); await loadAll(); showToast("Template deleted"); }
-    catch (error) { showToast(error.message); }
-  };
-
-  const createCampaign = async (e) => {
-    e.preventDefault();
-    try {
-      const data = await api("/api/campaigns", { method: "POST", body: JSON.stringify(campaignForm) });
-      setCampaignForm(emptyCampaign); await loadAll();
-      showToast(`Campaign created: ${data.campaign?.name || campaignForm.name}`);
-    } catch (error) { showToast(error.message); }
-  };
-
-  const sendCampaign = async (campaign) => {
-    if (!window.confirm(`Send "${campaign.name}" to all contacts in the selected list? This may send real WhatsApp messages.`)) return;
-    try {
-      await api(`/api/campaigns/${campaign.id}/send`, { method: "POST" });
-      showToast("Campaign started. Status will refresh automatically.");
-      await loadAll();
-    } catch (error) { showToast(error.message); }
-  };
-
-  const scheduleMessage = async (e) => {
-    e.preventDefault();
-    try {
-      const scheduledAt = new Date(`${scheduleForm.date}T${scheduleForm.time}`).toISOString();
-      await api("/api/scheduled-messages", {
-        method: "POST",
-        body: JSON.stringify({ listId: scheduleForm.listId, message: scheduleForm.message, scheduledAt }),
-      });
-      setScheduleForm({ listId: "", message: "", date: "", time: "" });
-      await loadAll(); showToast("Message scheduled successfully");
-    } catch (error) { showToast(error.message); }
-  };
-
-  const cancelSchedule = async (item) => {
-    if (!window.confirm("Cancel this scheduled message?")) return;
-    try { await api(`/api/scheduled-messages/${item.id}`, { method: "DELETE" }); await loadAll(); showToast("Schedule cancelled"); }
-    catch (error) { showToast(error.message); }
-  };
-
-  const saveSettings = async (e) => {
-    e.preventDefault();
-    try { await api("/api/settings", { method: "PUT", body: JSON.stringify(settingsForm) }); await loadAll(); showToast("Settings saved"); }
-    catch (error) { showToast(error.message); }
-  };
-
-  const chooseTemplate = (id) => {
-    setSelectedTemplate(id);
-    const item = templates.find((t) => t.id === id);
-    if (item) {
-      setCampaignForm((old) => ({ ...old, message: item.text }));
-      setScheduleForm((old) => ({ ...old, message: item.text }));
+      const res = await api(`/api/campaigns/${id}/send`, { method: "POST" });
+      notify(res.message || "Campaign processed");
+    } catch (error) {
+      notify(error.message, "error");
+    } finally {
+      setSendingId(null);
+      await loadAll(true);
     }
+  }, [api, notify, loadAll]);
+
+  const go = (id) => { setPage(id); setMoreOpen(false); window.scrollTo({ top: 0 }); };
+
+  const ctx = { auth, logout, api, notify, confirm, loadAll, runCampaign, sendingId, loading, page, setPage: go, ...data };
+
+  const pages = {
+    dashboard: <DashboardPage />, campaign: <CampaignWizard />, contacts: <ContactsPage />, lists: <ListsPage />,
+    templates: <TemplatesPage />, scheduled: <ScheduledPage />, reports: <ReportsPage />, media: <MediaPage />, settings: <SettingsPage />,
   };
 
-  const filteredContacts = useMemo(() => contacts.filter((c) =>
-    `${c.name} ${c.phone} ${c.email}`.toLowerCase().includes(contactSearch.toLowerCase())
-  ), [contacts, contactSearch]);
-
-  const filteredLists = useMemo(() => lists.filter((l) =>
-    `${l.name} ${l.description}`.toLowerCase().includes(search.toLowerCase())
-  ), [lists, search]);
-
-  const filteredTemplates = useMemo(() => templates.filter((t) =>
-    `${t.name} ${t.text}`.toLowerCase().includes(search.toLowerCase())
-  ), [templates, search]);
-
-  const prettyDate = (value) => value ? new Date(value).toLocaleString() : "-";
-
-  const pageHeader = (title, subtitle, icon, action) => (
-    <div className="page-head">
-      <div className="page-title">
-        <div className="stat-icon blue">{icon}</div>
-        <div><h1>{title}</h1><p>{subtitle}</p></div>
-      </div>
-      {action}
-    </div>
-  );
-
-  const refreshButton = <button className="outline-btn" onClick={refresh} disabled={loading}><RefreshCw size={16} /> Refresh</button>;
-
-  const statCard = (Icon, label, value, cls = "blue") => (
-    <div className="stat-card" key={label}>
-      <div className={`stat-icon ${cls}`}><Icon size={27} /></div>
-      <div className="stat-info"><span>{label}</span><h2>{value ?? 0}</h2></div>
-      <ChevronRight size={20} className="chev" />
-    </div>
-  );
-
-  const tableStyle = { width: "100%", borderCollapse: "collapse", textAlign: "left" };
-  const thStyle = { padding: 13, borderBottom: "1px solid #e8edf5", color: "#526078", fontSize: 13, whiteSpace: "nowrap" };
-  const tdStyle = { padding: 13, borderBottom: "1px solid #eef1f6", fontSize: 14, verticalAlign: "middle" };
-  const actionStyle = { display: "flex", gap: 7, alignItems: "center" };
-  const smallBtn = { border: "1px solid #dce3ef", background: "#fff", borderRadius: 8, padding: "7px 9px", cursor: "pointer", display: "inline-flex", alignItems: "center", gap: 5, color: "#1746c9" };
-  const dangerBtn = { ...smallBtn, color: "#c0392b" };
-  const fieldStyle = { width: "100%", padding: 12, border: "1px solid #dce3ef", borderRadius: 8, marginBottom: 14, boxSizing: "border-box" };
-  const labelStyle = { display: "block", marginBottom: 7, fontWeight: 600, fontSize: 14, color: "#26344d" };
-  const modalOverlay = { position: "fixed", inset: 0, background: "rgba(0,0,0,.45)", display: "flex", justifyContent: "center", alignItems: "center", zIndex: 1000, padding: 18 };
-  const modalPanel = { width: "100%", maxWidth: 520, maxHeight: "90vh", overflowY: "auto", background: "#fff", borderRadius: 14, padding: 24, boxSizing: "border-box" };
-
-  const renderContactModal = () => contactModal && (
-    <div style={modalOverlay} onClick={() => setContactModal(false)}>
-      <div className="panel" style={modalPanel} onClick={(e) => e.stopPropagation()}>
-        <div className="panel-head"><h3>{editingContact ? "Edit Contact" : "Add New Contact"}</h3><button className="dots" onClick={() => setContactModal(false)}><X size={20} /></button></div>
-        <form onSubmit={saveContact}>
-          <label style={labelStyle}>Full Name *</label><input required style={fieldStyle} value={contactForm.name} onChange={(e) => setContactForm({ ...contactForm, name: e.target.value })} placeholder="Enter full name" />
-          <label style={labelStyle}>Phone Number *</label><input required type="tel" style={fieldStyle} value={contactForm.phone} onChange={(e) => setContactForm({ ...contactForm, phone: e.target.value })} placeholder="923001234567" />
-          <label style={labelStyle}>Email Address</label><input type="email" style={fieldStyle} value={contactForm.email} onChange={(e) => setContactForm({ ...contactForm, email: e.target.value })} placeholder="example@email.com" />
-          <button className="primary-button" type="submit" style={{ width: "100%", justifyContent: "center" }}>{editingContact ? "Update Contact" : "Save Contact"}</button>
-        </form>
-      </div>
-    </div>
-  );
-
-  const renderListModal = () => listModal && (
-    <div style={modalOverlay} onClick={() => setListModal(false)}>
-      <div className="panel" style={modalPanel} onClick={(e) => e.stopPropagation()}>
-        <div className="panel-head"><h3>{editingList ? "Edit List" : "Create List"}</h3><button className="dots" onClick={() => setListModal(false)}><X size={20} /></button></div>
-        <form onSubmit={saveList}>
-          <label style={labelStyle}>List Name *</label><input required style={fieldStyle} value={listForm.name} onChange={(e) => setListForm({ ...listForm, name: e.target.value })} placeholder="e.g. Premium Customers" />
-          <label style={labelStyle}>Description</label><textarea style={{ ...fieldStyle, minHeight: 90 }} value={listForm.description} onChange={(e) => setListForm({ ...listForm, description: e.target.value })} placeholder="Describe this audience..." />
-          <button className="primary-button" type="submit" style={{ width: "100%", justifyContent: "center" }}>{editingList ? "Update List" : "Create List"}</button>
-        </form>
-      </div>
-    </div>
-  );
-
-  const renderTemplateModal = () => templateModal && (
-    <div style={modalOverlay} onClick={() => setTemplateModal(false)}>
-      <div className="panel" style={modalPanel} onClick={(e) => e.stopPropagation()}>
-        <div className="panel-head"><h3>{editingTemplate ? "Edit Template" : "Create Template"}</h3><button className="dots" onClick={() => setTemplateModal(false)}><X size={20} /></button></div>
-        <form onSubmit={saveTemplate}>
-          <label style={labelStyle}>Template Name *</label><input required style={fieldStyle} value={templateForm.name} onChange={(e) => setTemplateForm({ ...templateForm, name: e.target.value })} placeholder="e.g. Welcome Message" />
-          <label style={labelStyle}>Message Text *</label><textarea required style={{ ...fieldStyle, minHeight: 130 }} value={templateForm.text} onChange={(e) => setTemplateForm({ ...templateForm, text: e.target.value })} placeholder="Write your message..." />
-          <button className="primary-button" type="submit" style={{ width: "100%", justifyContent: "center" }}>{editingTemplate ? "Update Template" : "Save Template"}</button>
-        </form>
-      </div>
-    </div>
-  );
+  const closeConfirm = (result) => { confirmState.resolve(result); setConfirmState(null); };
 
   return (
-    <div className="app-shell">
-      <aside className="sidebar">
-        <Logo />
-        <nav>
-          {navItems.map(({ name, icon: Icon }) => (
-            <button key={name} className={`nav-item ${active === name ? "active" : ""}`} onClick={() => setActive(name)}>
-              <Icon size={20} strokeWidth={2} /><span>{name}</span>
-              {name === "Media Library" && <span style={{ marginLeft: "auto", fontSize: 10, opacity: .6 }}>Later</span>}
-            </button>
-          ))}
-        </nav>
-        <div className="sidebar-bottom">
-          <div className="user-card">
-            <div className="user-row"><div className="user-icon"><Users size={22} /></div><div><strong>Mubshar</strong><span>Owner</span></div></div>
-            <button className="logout" onClick={() => showToast("Logout is not connected to an authentication system yet")}><LogOut size={20} /><span>Log Out</span></button>
+    <AppContext.Provider value={ctx}>
+      <div className="app">
+        <aside className="sidebar">
+          <Logo />
+          <nav className="nav">
+            {NAV.map(({ id, label, icon: Icon }) => (
+              <button key={id} className={`nav-link ${page === id ? "active" : ""}`} onClick={() => go(id)}>
+                <Icon size={19} /><span>{label}</span>{id === "media" && <span className="soon">Later</span>}
+              </button>
+            ))}
+          </nav>
+          <div className="sidebar-foot">
+            <div className="user-chip">
+              <div className="avatar">{auth.user.slice(0, 1).toUpperCase()}</div>
+              <div><strong>{auth.user}</strong><span>Owner</span></div>
+            </div>
+            <button className="nav-link" onClick={logout}><LogOut size={19} /><span>Log out</span></button>
           </div>
+        </aside>
+
+        <div className="main">
+          <header className="topbar">
+            <Logo />
+            <div className="topbar-title">{NAV.find((n) => n.id === page)?.label}</div>
+            <span className="spacer" />
+            <button className="icon-btn" onClick={() => loadAll(true).then(() => notify("Data refreshed"))} aria-label="Refresh"><RefreshCw size={18} /></button>
+            <div className="avatar">{auth.user.slice(0, 1).toUpperCase()}</div>
+          </header>
+          <main className="content">{pages[page]}</main>
         </div>
-        <svg className="deco" viewBox="0 0 252 120" preserveAspectRatio="none"><path d="M252 0 Q 200 50 120 120 L252 120 Z" fill="#f98a1a" /><path d="M0 22 Q 100 40 150 120 L0 120 Z" fill="#0b43c4" /></svg>
-      </aside>
 
-      <main className="main-area">
-        <header className="topbar"><button className="icon-button bell" onClick={() => showToast("No new notifications")}><Bell size={22} /><span className="bell-dot" /></button><div className="avatar">M</div></header>
-        <section className="content">
-          {active === "Contacts" && <>
-            {pageHeader("Contacts", "Manage your Energy Mart audience.", <Users size={28} />, <button className="primary-button" onClick={() => { setEditingContact(null); setContactForm(emptyContact); setContactModal(true); }}><Plus size={18} /> Add Contact</button>)}
-            <div className="stats-grid">{statCard(Users, "Total Contacts", contacts.length)}</div>
-            <div className="panel">
-              <div className="panel-head"><h3><Users size={23} color="#1746c9" /> Contact Directory</h3>{refreshButton}</div>
-              <div className="select-wrap" style={{ marginBottom: 18 }}><Search size={18} /><input placeholder="Search by name, phone or email..." value={contactSearch} onChange={(e) => setContactSearch(e.target.value)} /></div>
-              {loading ? <p>Loading...</p> : filteredContacts.length === 0 ? <div style={{ padding: 35, textAlign: "center" }}><Users size={38} color="#1746c9" /><h3>No contacts found</h3><p>Add your first contact to get started.</p></div> :
-                <div style={{ overflowX: "auto" }}><table style={tableStyle}><thead><tr>{["Name", "Phone", "Email", "Created At", "Actions"].map(x => <th style={thStyle} key={x}>{x}</th>)}</tr></thead><tbody>
-                  {filteredContacts.map(c => <tr key={c.id}><td style={tdStyle}><strong>{c.name}</strong></td><td style={tdStyle}>{c.phone}</td><td style={tdStyle}>{c.email || "-"}</td><td style={tdStyle}>{prettyDate(c.createdAt)}</td><td style={tdStyle}><div style={actionStyle}><button style={smallBtn} onClick={() => { setEditingContact(c); setContactForm({ name: c.name, phone: c.phone, email: c.email || "" }); setContactModal(true); }}><Edit3 size={15} /> Edit</button><button style={dangerBtn} onClick={() => deleteContact(c)}><Trash2 size={15} /></button></div></td></tr>)}
-                </tbody></table></div>}
-            </div>
-          </>}
+        <nav className="bottom-nav">
+          {NAV.filter((n) => BOTTOM_IDS.includes(n.id)).map(({ id, short, icon: Icon }) => (
+            <button key={id} className={page === id ? "active" : ""} onClick={() => go(id)}><Icon size={21} />{short}</button>
+          ))}
+          <button className={!BOTTOM_IDS.includes(page) ? "active" : ""} onClick={() => setMoreOpen(true)}><MoreHorizontal size={21} />More</button>
+        </nav>
 
-          {active === "Lists" && <>
-            {pageHeader("Contact Lists", "Organize contacts into audiences for campaigns.", <Rows3 size={28} />, <button className="primary-button" onClick={() => { setEditingList(null); setListForm(emptyList); setListModal(true); }}><Plus size={18} /> Create List</button>)}
-            <div className="stats-grid">{statCard(Rows3, "Total Lists", lists.length)}{statCard(Users, "Contacts", contacts.length, "orange")}</div>
-            <div className="panel"><div className="panel-head"><h3><Rows3 size={23} color="#1746c9" /> All Lists</h3>{refreshButton}</div>
-              <div className="select-wrap" style={{ marginBottom: 18 }}><Search size={18} /><input placeholder="Search lists..." value={search} onChange={e => setSearch(e.target.value)} /></div>
-              {filteredLists.length === 0 ? <p style={{ padding: 25 }}>No lists yet. Create your first list.</p> :
-                <div style={{ overflowX: "auto" }}><table style={tableStyle}><thead><tr>{["List Name", "Description", "Contacts", "Created At", "Actions"].map(x => <th key={x} style={thStyle}>{x}</th>)}</tr></thead><tbody>
-                  {filteredLists.map(l => <tr key={l.id}><td style={tdStyle}><strong>{l.name}</strong></td><td style={tdStyle}>{l.description || "-"}</td><td style={tdStyle}>{l.count || 0}</td><td style={tdStyle}>{prettyDate(l.createdAt)}</td><td style={tdStyle}><div style={actionStyle}><button style={smallBtn} onClick={() => openMembers(l)}><Users size={15} /> Members</button><button style={smallBtn} onClick={() => { setEditingList(l); setListForm({ name: l.name, description: l.description || "" }); setListModal(true); }}><Edit3 size={15} /></button><button style={dangerBtn} onClick={() => deleteList(l)}><Trash2 size={15} /></button></div></td></tr>)}
-                </tbody></table></div>}
+        {moreOpen && (
+          <div className="sheet-overlay" onClick={() => setMoreOpen(false)}>
+            <div className="sheet" onClick={(e) => e.stopPropagation()}>
+              {NAV.filter((n) => !BOTTOM_IDS.includes(n.id)).map(({ id, label, icon: Icon }) => (
+                <button key={id} className={`nav-link ${page === id ? "active" : ""}`} onClick={() => go(id)}><Icon size={20} /><span>{label}</span></button>
+              ))}
+              <button className="nav-link" onClick={logout}><LogOut size={20} /><span>Log out</span></button>
             </div>
-          </>}
+          </div>
+        )}
 
-          {active === "Templates" && <>
-            {pageHeader("Message Templates", "Create and manage reusable WhatsApp messages.", <ClipboardList size={28} />, <button className="primary-button" onClick={() => { setEditingTemplate(null); setTemplateForm(emptyTemplate); setTemplateModal(true); }}><Plus size={18} /> Create Template</button>)}
-            <div className="stats-grid">{statCard(FileText, "Total Templates", templates.length)}</div>
-            <div className="panel"><div className="panel-head"><h3><FileText size={23} color="#1746c9" /> Saved Templates</h3>{refreshButton}</div>
-              <div className="select-wrap" style={{ marginBottom: 18 }}><Search size={18} /><input placeholder="Search templates..." value={search} onChange={e => setSearch(e.target.value)} /></div>
-              {filteredTemplates.length === 0 ? <p style={{ padding: 25 }}>No templates created yet.</p> :
-                filteredTemplates.map(t => <div className="item-row" key={t.id}><div className="item-icon square"><FileText size={22} color="#1746c9" /></div><div className="item-info"><strong>{t.name}</strong><span style={{ whiteSpace: "pre-wrap" }}>{t.text}</span></div><div style={actionStyle}><button style={smallBtn} onClick={() => { setEditingTemplate(t); setTemplateForm({ name: t.name, text: t.text }); setTemplateModal(true); }}><Edit3 size={15} /></button><button style={dangerBtn} onClick={() => deleteTemplate(t)}><Trash2 size={15} /></button></div></div>)}
-            </div>
-          </>}
+        {toast && <div className={`toast ${toast.type === "error" ? "error" : ""}`} role="status">{toast.message}</div>}
 
-          {active === "WhatsApp Messaging" && <>
-            <div className="page-head"><div className="page-title"><WhatsAppLogo /><div><h1>WhatsApp Bulk Messaging</h1><p>Create campaigns and send messages to your selected audiences.</p></div></div>{refreshButton}</div>
-            <div className="stats-grid">
-              {statCard(Rows3, "Total Lists", lists.length)}
-              {statCard(FileText, "Templates", templates.length, "orange")}
-              {statCard(Send, "Messages Sent", reports.sent || 0)}
-              {statCard(AlertCircle, "Failed Messages", reports.failed || 0, "orange")}
+        {confirmState && (
+          <Modal title="Please confirm" onClose={() => closeConfirm(false)}>
+            <p className="confirm-text">{confirmState.message}</p>
+            <div className="modal-foot">
+              <button className="btn btn-outline" onClick={() => closeConfirm(false)}>Cancel</button>
+              <button className="btn btn-primary" onClick={() => closeConfirm(true)}>{confirmState.confirmLabel}</button>
             </div>
-            <div className="row-3">
-              <div className="panel"><div className="panel-head"><h3><Users size={23} color="#1746c9" /> Create / Manage Lists</h3><button className="outline-btn" onClick={() => setActive("Lists")}><Plus size={16} /> Manage</button></div>
-                {lists.slice(0, 4).map(l => <div className="item-row" key={l.id}><div className="item-icon"><Users size={22} color="#1746c9" /></div><div className="item-info"><strong>{l.name}</strong><span>{l.count || 0} contacts</span></div><button className="dots" onClick={() => openMembers(l)}><MoreVertical size={20} /></button></div>)}
-                {!lists.length && <p>Create a list to start a campaign.</p>}
-              </div>
-              <div className="panel"><div className="panel-head"><h3><FileText size={23} color="#1746c9" /> Message Templates</h3><button className="outline-btn" onClick={() => setActive("Templates")}><Plus size={16} /> Manage</button></div>
-                {templates.slice(0, 4).map(t => <div className="item-row" key={t.id}><div className="item-icon square"><FileText size={21} color="#1746c9" /></div><div className="item-info"><strong className="sm">{t.name}</strong><span>{t.text}</span></div></div>)}
-                {!templates.length && <p>Create a reusable template.</p>}
-              </div>
-              <div className="panel ready"><PhoneIllustration /><h3>Ready to Send?</h3><p>Select a list, compose a message and create a campaign.</p><button className="start-btn" onClick={() => document.getElementById("campaign-form")?.scrollIntoView({ behavior: "smooth" })}><Send size={18} /> Create Campaign</button></div>
-            </div>
-            <div className="row-3 bottom">
-              <div className="panel" id="campaign-form"><div className="card-title"><Send size={28} color="#1746c9" /><div><h3>Create Campaign</h3><p>Send to all members of a list</p></div></div>
-                <form onSubmit={createCampaign}>
-                  <label style={labelStyle}>Campaign Name *</label><input required style={fieldStyle} placeholder="e.g. December Offer" value={campaignForm.name} onChange={e => setCampaignForm({ ...campaignForm, name: e.target.value })} />
-                  <label style={labelStyle}>Select List *</label><select required style={fieldStyle} value={campaignForm.listId} onChange={e => setCampaignForm({ ...campaignForm, listId: e.target.value })}><option value="">Choose audience</option>{lists.map(l => <option key={l.id} value={l.id}>{l.name} ({l.count || 0})</option>)}</select>
-                  <label style={labelStyle}>Template (optional)</label><select style={fieldStyle} value={selectedTemplate} onChange={e => { chooseTemplate(e.target.value); }}><option value="">Write custom message</option>{templates.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}</select>
-                  <label style={labelStyle}>Message *</label><textarea required style={{ ...fieldStyle, minHeight: 125 }} value={campaignForm.message} onChange={e => setCampaignForm({ ...campaignForm, message: e.target.value })} placeholder="Write your WhatsApp message..." />
-                  <button className="primary-button" type="submit" style={{ width: "100%", justifyContent: "center" }}>Create Campaign</button>
-                </form>
-              </div>
-              <div className="panel"><div className="card-title"><CalendarDays size={28} color="#1746c9" /><div><h3>Schedule Message</h3><p>Plan a message for later</p></div></div>
-                <form onSubmit={scheduleMessage}>
-                  <label style={labelStyle}>Select List *</label><select required style={fieldStyle} value={scheduleForm.listId} onChange={e => setScheduleForm({ ...scheduleForm, listId: e.target.value })}><option value="">Choose audience</option>{lists.map(l => <option key={l.id} value={l.id}>{l.name} ({l.count || 0})</option>)}</select>
-                  <label style={labelStyle}>Template (optional)</label><select style={fieldStyle} value={selectedTemplate} onChange={e => chooseTemplate(e.target.value)}><option value="">Choose template</option>{templates.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}</select>
-                  <label style={labelStyle}>Message *</label><textarea required style={{ ...fieldStyle, minHeight: 90 }} value={scheduleForm.message} onChange={e => setScheduleForm({ ...scheduleForm, message: e.target.value })} placeholder="Write message..." />
-                  <label style={labelStyle}>Date *</label><input required type="date" min={new Date().toISOString().slice(0, 10)} style={fieldStyle} value={scheduleForm.date} onChange={e => setScheduleForm({ ...scheduleForm, date: e.target.value })} />
-                  <label style={labelStyle}>Time *</label><input required type="time" style={fieldStyle} value={scheduleForm.time} onChange={e => setScheduleForm({ ...scheduleForm, time: e.target.value })} />
-                  <button className="blue-btn" type="submit" style={{ width: "100%" }}>Schedule Message</button>
-                </form>
-              </div>
-              <div className="panel"><div className="card-title"><BarChart3 size={28} color="#1746c9" /><div><h3>Campaign Overview</h3><p>Live campaign status</p></div></div>
-                <p><strong>Total campaigns:</strong> {reports.totalCampaigns || 0}</p><p><strong>Messages processed:</strong> {reports.totalMessages || 0}</p><p><strong>Sent:</strong> {reports.sent || 0}</p><p><strong>Failed:</strong> {reports.failed || 0}</p><button className="outline-btn" onClick={() => setActive("Reports")}>View Reports <ChevronRight size={16} /></button>
-              </div>
-            </div>
-            <div className="panel" style={{ marginTop: 22 }}><div className="panel-head"><h3><Send size={22} color="#1746c9" /> Campaign History</h3>{refreshButton}</div>
-              {!campaigns.length ? <p>No campaigns created yet.</p> : <div style={{ overflowX: "auto" }}><table style={tableStyle}><thead><tr>{["Campaign", "Audience", "Status", "Total", "Sent", "Failed", "Created", "Action"].map(x => <th style={thStyle} key={x}>{x}</th>)}</tr></thead><tbody>
-                {[...campaigns].reverse().map(c => <tr key={c.id}><td style={tdStyle}><strong>{c.name}</strong></td><td style={tdStyle}>{lists.find(l => l.id === c.listId)?.name || c.listId}</td><td style={tdStyle}><Status value={c.status} /></td><td style={tdStyle}>{c.total || 0}</td><td style={tdStyle}>{c.sent || 0}</td><td style={tdStyle}>{c.failed || 0}</td><td style={tdStyle}>{prettyDate(c.createdAt)}</td><td style={tdStyle}><button disabled={["Processing", "Completed"].includes(c.status)} style={{ ...smallBtn, opacity: ["Processing", "Completed"].includes(c.status) ? .5 : 1 }} onClick={() => sendCampaign(c)}><Play size={14} /> Send</button></td></tr>)}
-              </tbody></table></div>}
-            </div>
-          </>}
-
-          {active === "Scheduled Messages" && <>
-            {pageHeader("Scheduled Messages", "Review and cancel messages waiting to be sent.", <Clock3 size={28} />, refreshButton)}
-            <div className="stats-grid">{statCard(Clock3, "Total Scheduled", scheduled.length)}{statCard(CheckCircle2, "Sent", scheduled.filter(x => x.status === "Sent").length, "orange")}{statCard(AlertCircle, "Pending", scheduled.filter(x => x.status === "Pending").length)}</div>
-            <div className="panel"><div className="panel-head"><h3><CalendarDays size={23} color="#1746c9" /> Schedule Queue</h3></div>
-              {!scheduled.length ? <p>No scheduled messages yet. Create one from WhatsApp Messaging.</p> : <div style={{ overflowX: "auto" }}><table style={tableStyle}><thead><tr>{["Audience", "Message", "Scheduled For", "Status", "Sent At", "Action"].map(x => <th key={x} style={thStyle}>{x}</th>)}</tr></thead><tbody>
-                {[...scheduled].reverse().map(s => <tr key={s.id}><td style={tdStyle}>{lists.find(l => l.id === s.listId)?.name || s.listId}</td><td style={{ ...tdStyle, maxWidth: 300 }}>{s.message}</td><td style={tdStyle}>{prettyDate(s.scheduledAt)}</td><td style={tdStyle}><Status value={s.status} /></td><td style={tdStyle}>{prettyDate(s.sentAt)}</td><td style={tdStyle}>{s.status === "Pending" ? <button style={dangerBtn} onClick={() => cancelSchedule(s)}><Ban size={15} /> Cancel</button> : "-"}</td></tr>)}
-              </tbody></table></div>}
-            </div>
-          </>}
-
-          {active === "Reports" && <>
-            {pageHeader("Reports & Analytics", "Track campaign performance and WhatsApp delivery results.", <BarChart3 size={28} />, refreshButton)}
-            <div className="stats-grid">
-              {statCard(ClipboardList, "Total Campaigns", reports.totalCampaigns || 0)}
-              {statCard(MessageSquare, "Total Messages", reports.totalMessages || 0, "orange")}
-              {statCard(CheckCircle2, "Messages Sent", reports.sent || 0)}
-              {statCard(AlertCircle, "Failed Messages", reports.failed || 0, "orange")}
-            </div>
-            <div className="panel"><div className="panel-head"><h3><BarChart3 size={23} color="#1746c9" /> Campaign Summary</h3></div>
-              <div className="stats-grid" style={{ marginBottom: 0 }}>{statCard(Clock3, "Pending Campaigns", reports.pendingCampaigns || 0)}{statCard(RefreshCw, "Processing", reports.processingCampaigns || 0, "orange")}</div>
-            </div>
-            <div className="panel" style={{ marginTop: 22 }}><div className="panel-head"><h3><MessageSquare size={23} color="#1746c9" /> Message Delivery History</h3>{refreshButton}</div>
-              {!logs.length ? <p>No message logs available yet.</p> : <div style={{ overflowX: "auto" }}><table style={tableStyle}><thead><tr>{["Recipient", "Message", "Status", "Error", "Date"].map(x => <th key={x} style={thStyle}>{x}</th>)}</tr></thead><tbody>
-                {[...logs].reverse().map(log => <tr key={log.id}><td style={tdStyle}>{log.to}</td><td style={{ ...tdStyle, maxWidth: 320 }}>{log.message}</td><td style={tdStyle}><Status value={log.status} /></td><td style={{ ...tdStyle, color: "#b33" }}>{log.error || "-"}</td><td style={tdStyle}>{prettyDate(log.createdAt)}</td></tr>)}
-              </tbody></table></div>}
-            </div>
-          </>}
-
-          {active === "Settings" && <>
-            {pageHeader("Settings", "Manage dashboard preferences stored in your Google Sheet.", <Settings size={28} />, refreshButton)}
-            <div className="panel"><div className="panel-head"><h3><Settings size={23} color="#1746c9" /> Application Settings</h3></div>
-              <form onSubmit={saveSettings}>
-                {Object.keys(settingsForm).length ? Object.entries(settingsForm).map(([key, value]) => <div key={key}><label style={labelStyle}>{key}</label><input style={fieldStyle} value={value ?? ""} onChange={e => setSettingsForm(old => ({ ...old, [key]: e.target.value }))} /></div>) : <p>No custom settings saved yet. Add a setting below.</p>}
-                <AddSetting onAdd={(key, value) => setSettingsForm(old => ({ ...old, [key]: value }))} />
-                <button className="primary-button" type="submit"><Save size={17} /> Save Settings</button>
-              </form>
-              <p style={{ color: "#778399", fontSize: 12, marginTop: 18 }}>WhatsApp API credentials must remain in the backend .env file and are not managed here.</p>
-            </div>
-          </>}
-
-          {active === "Media Library" && <>
-            {pageHeader("Media Library", "Media uploads are not connected yet.", <ImageIcon size={28} />)}
-            <div className="panel ready"><CloudUpload size={42} color="#1746c9" /><h3>Media Library Coming Later</h3><p>As requested, media upload and storage are being left for a later phase.</p></div>
-          </>}
-        </section>
-      </main>
-
-      {toast && <div className="toast">{toast}</div>}
-      {renderContactModal()}
-      {renderListModal()}
-      {renderTemplateModal()}
-
-      {memberList && <div style={modalOverlay} onClick={() => setMemberList(null)}><div className="panel" style={{ ...modalPanel, maxWidth: 650 }} onClick={e => e.stopPropagation()}>
-        <div className="panel-head"><h3>Members: {memberList.name}</h3><button className="dots" onClick={() => setMemberList(null)}><X size={20} /></button></div>
-        <div style={{ display: "flex", gap: 8, marginBottom: 18, flexWrap: "wrap" }}><select style={{ ...fieldStyle, flex: 1, margin: 0 }} value={memberContactId} onChange={e => setMemberContactId(e.target.value)}><option value="">Select contact to add</option>{contacts.filter(c => !memberContacts.some(m => m.id === c.id)).map(c => <option key={c.id} value={c.id}>{c.name} - {c.phone}</option>)}</select><button className="primary-button" onClick={addMember}><Plus size={16} /> Add</button></div>
-        {memberContacts.length ? memberContacts.map(c => <div className="item-row" key={c.id}><div className="item-info"><strong>{c.name}</strong><span>{c.phone} {c.email ? `· ${c.email}` : ""}</span></div><button style={dangerBtn} onClick={() => removeMember(c)}><Trash2 size={15} /> Remove</button></div>) : <p>No contacts in this list yet.</p>}
-      </div></div>}
-    </div>
+          </Modal>
+        )}
+      </div>
+    </AppContext.Provider>
   );
 }
 
-function Status({ value }) {
-  const good = ["Sent", "Completed"].includes(value);
-  const bad = ["Failed", "Partially Failed"].includes(value);
-  const bg = good ? "#e8f7ee" : bad ? "#fdeceb" : "#fff5df";
-  const color = good ? "#16834a" : bad ? "#b83228" : "#9b6a00";
-  return <span style={{ display: "inline-block", padding: "5px 9px", borderRadius: 20, background: bg, color, fontSize: 12, fontWeight: 700 }}>{value || "Unknown"}</span>;
-}
+/* ==========================================================
+   ROOT
+   ========================================================== */
 
-function AddSetting({ onAdd }) {
-  const [key, setKey] = useState("");
-  const [value, setValue] = useState("");
-  return <div style={{ display: "flex", gap: 8, flexWrap: "wrap", margin: "12px 0 18px" }}>
-    <input placeholder="New setting key" value={key} onChange={e => setKey(e.target.value)} style={{ flex: 1, minWidth: 150, padding: 11, border: "1px solid #dce3ef", borderRadius: 8 }} />
-    <input placeholder="Value" value={value} onChange={e => setValue(e.target.value)} style={{ flex: 1, minWidth: 150, padding: 11, border: "1px solid #dce3ef", borderRadius: 8 }} />
-    <button type="button" className="outline-btn" onClick={() => { if (!key.trim()) return; onAdd(key.trim(), value); setKey(""); setValue(""); }}><Plus size={16} /> Add Setting</button>
-  </div>;
-}
+export default function App() {
+  const [auth, setAuth] = useState(() => {
+    const token = store.get(TOKEN_KEY);
+    return token ? { token, user: store.get(USER_KEY) || "Owner" } : null;
+  });
 
-export default App;
+  const logout = useCallback(() => {
+    store.del(TOKEN_KEY);
+    store.del(USER_KEY);
+    setAuth(null);
+  }, []);
+
+  const login = (token, user) => {
+    store.set(TOKEN_KEY, token);
+    store.set(USER_KEY, user);
+    setAuth({ token, user });
+  };
+
+  if (!auth) return <Login onLogin={login} />;
+
+  return <Shell auth={auth} logout={logout} />;
+}
